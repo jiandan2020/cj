@@ -146,6 +146,9 @@ function seed_application_data(PDO $pdo): void
         $set->execute([$key, $value]);
     }
 
+    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_scores_subject_score ON scores(subject, score)');
+    cleanup_old_records($pdo);
+
     if ((int) $pdo->query('SELECT COUNT(*) FROM admins')->fetchColumn() === 0) {
         $hash = (string) (app_config()['admin_password_hash'] ?? '');
         if ($hash !== '') {
@@ -154,6 +157,21 @@ function seed_application_data(PDO $pdo): void
             )->execute(['admin', $hash]);
         }
     }
+}
+
+function cleanup_old_records(PDO $pdo): void
+{
+    // 每天至多清理一次：访问日志保留 90 天，过期限流记录直接删除。
+    $last = $pdo->query("SELECT v FROM meta WHERE k = 'last_cleanup'")->fetchColumn();
+    $today = date('Y-m-d');
+    if ($last === $today) {
+        return;
+    }
+    $pdo->exec("DELETE FROM access_logs WHERE created_at < datetime('now', '-90 days')");
+    $pdo->exec('DELETE FROM rate_limits WHERE window_started < ' . (time() - 86400));
+    $pdo->prepare(
+        "INSERT INTO meta (k, v) VALUES ('last_cleanup', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+    )->execute([$today]);
 }
 
 function seed_if_empty(PDO $pdo): void
@@ -249,16 +267,6 @@ function csrf_ok(): bool
     return is_string($sent) && is_string($known) && $known !== '' && hash_equals($known, $sent);
 }
 
-function admin_password_ok(string $password): bool
-{
-    $env = getenv('SCORE_ADMIN_PASSWORD');
-    if (is_string($env) && $env !== '') {
-        return hash_equals($env, $password);
-    }
-    $hash = app_config()['admin_password_hash'] ?? '';
-    return is_string($hash) && $hash !== '' && password_verify($password, $hash);
-}
-
 function setting(string $key, string $default = ''): string
 {
     $stmt = app_pdo()->prepare('SELECT v FROM settings WHERE k = ?');
@@ -315,22 +323,20 @@ function rate_limit_allows(string $scope, int $maximumHits, int $windowSeconds):
     $pdo = app_pdo();
     $ip = client_ip();
     $now = time();
-    $stmt = $pdo->prepare('SELECT window_started, hits FROM rate_limits WHERE scope = ? AND ip_address = ?');
-    $stmt->execute([$scope, $ip]);
-    $row = $stmt->fetch();
-    if (!$row || $now - (int) $row['window_started'] >= $windowSeconds) {
-        $pdo->prepare(
-            'INSERT INTO rate_limits (scope, ip_address, window_started, hits) VALUES (?, ?, ?, 1)
-             ON CONFLICT(scope, ip_address) DO UPDATE SET window_started = excluded.window_started, hits = 1'
-        )->execute([$scope, $ip, $now]);
-        return true;
-    }
-    if ((int) $row['hits'] >= $maximumHits) {
-        return false;
-    }
-    $pdo->prepare('UPDATE rate_limits SET hits = hits + 1 WHERE scope = ? AND ip_address = ?')
-        ->execute([$scope, $ip]);
-    return true;
+    // 单条原子 upsert 完成窗口重置与计数，避免并发下先读后写的竞态。
+    // 窗口已过期则重置为 1；未过期且未达上限才递增；已达上限时
+    // WHERE 不成立、无行返回，即拒绝。
+    $stmt = $pdo->prepare(
+        'INSERT INTO rate_limits (scope, ip_address, window_started, hits) VALUES (?, ?, ?, 1)
+         ON CONFLICT(scope, ip_address) DO UPDATE SET
+             window_started = CASE WHEN rate_limits.window_started <= ? THEN excluded.window_started ELSE rate_limits.window_started END,
+             hits = CASE WHEN rate_limits.window_started <= ? THEN 1 ELSE rate_limits.hits + 1 END
+         WHERE rate_limits.window_started <= ? OR rate_limits.hits < ?
+         RETURNING hits'
+    );
+    $expiredBefore = $now - $windowSeconds;
+    $stmt->execute([$scope, $ip, $now, $expiredBefore, $expiredBefore, $expiredBefore, $maximumHits]);
+    return $stmt->fetch() !== false;
 }
 
 function current_admin(): ?array

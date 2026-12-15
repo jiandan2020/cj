@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 final class Scoreboard
 {
-    public static function lookup(string $ticket, string $name, array $fieldValues = []): ?array
+    public static function lookup(string $ticket, string $name, ?array $fieldValues = null): ?array
     {
         $pdo = app_pdo();
         $conditions = ['c.ticket_no = ?', 'c.name = ?'];
@@ -67,7 +67,7 @@ final class Scoreboard
 
         $totalStmt = $pdo->prepare(
             'WITH totals AS (
-                SELECT candidate_id, SUM(score) AS total
+                SELECT candidate_id, ROUND(SUM(score), 1) AS total
                 FROM scores
                 GROUP BY candidate_id
             )
@@ -134,11 +134,14 @@ final class Scoreboard
         string $ticket,
         string $name,
         array $subjects,
-        array $fieldValues = []
+        ?array $fieldValues = null
     ): void
     {
         $pdo = app_pdo();
-        $pdo->beginTransaction();
+        $ownTransaction = !$pdo->inTransaction();
+        if ($ownTransaction) {
+            $pdo->beginTransaction();
+        }
         try {
             if ($id > 0) {
                 $stmt = $pdo->prepare('UPDATE candidates SET ticket_no = ?, name = ? WHERE id = ?');
@@ -162,19 +165,25 @@ final class Scoreboard
                 $insert->execute([$candidateId, $item['subject'], $item['score'], $order]);
                 $order++;
             }
-            $pdo->prepare('DELETE FROM candidate_field_values WHERE candidate_id = ?')->execute([$candidateId]);
-            $insertValue = $pdo->prepare(
-                'INSERT INTO candidate_field_values (candidate_id, field_id, value) VALUES (?, ?, ?)'
-            );
-            foreach (self::queryFields(false) as $field) {
-                $value = trim((string) ($fieldValues[$field['field_key']] ?? ''));
-                if ($value !== '') {
-                    $insertValue->execute([$candidateId, (int) $field['id'], $value]);
+            // $fieldValues 为 null 表示调用方未提供自定义字段（如 CSV 导入），
+            // 保留原有字段值；传数组则按数组整体替换。
+            if ($fieldValues !== null) {
+                $pdo->prepare('DELETE FROM candidate_field_values WHERE candidate_id = ?')->execute([$candidateId]);
+                $insertValue = $pdo->prepare(
+                    'INSERT INTO candidate_field_values (candidate_id, field_id, value) VALUES (?, ?, ?)'
+                );
+                foreach (self::queryFields(false) as $field) {
+                    $value = trim((string) ($fieldValues[$field['field_key']] ?? ''));
+                    if ($value !== '') {
+                        $insertValue->execute([$candidateId, (int) $field['id'], $value]);
+                    }
                 }
             }
-            $pdo->commit();
+            if ($ownTransaction) {
+                $pdo->commit();
+            }
         } catch (Throwable $error) {
-            if ($pdo->inTransaction()) {
+            if ($ownTransaction && $pdo->inTransaction()) {
                 $pdo->rollBack();
             }
             if ($error instanceof PDOException && str_contains($error->getMessage(), 'UNIQUE')) {
@@ -242,15 +251,24 @@ final class Scoreboard
         $pdo = app_pdo();
         $find = $pdo->prepare('SELECT id, name FROM candidates WHERE ticket_no = ?');
         $count = 0;
-        foreach ($grouped as $ticket => $person) {
-            $ticket = (string) $ticket;
-            $find->execute([$ticket]);
-            $existing = $find->fetch();
-            if ($existing && (string) $existing['name'] !== $person['name']) {
-                throw new InvalidArgumentException('准考证号 ' . $ticket . ' 已属于其他姓名，未导入');
+        $pdo->beginTransaction();
+        try {
+            foreach ($grouped as $ticket => $person) {
+                $ticket = (string) $ticket;
+                $find->execute([$ticket]);
+                $existing = $find->fetch();
+                if ($existing && (string) $existing['name'] !== $person['name']) {
+                    throw new InvalidArgumentException('准考证号 ' . $ticket . ' 已属于其他姓名，未导入');
+                }
+                self::save($existing ? (int) $existing['id'] : 0, $ticket, $person['name'], $person['subjects']);
+                $count++;
             }
-            self::save($existing ? (int) $existing['id'] : 0, $ticket, $person['name'], $person['subjects']);
-            $count++;
+            $pdo->commit();
+        } catch (Throwable $error) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $error;
         }
         return $count;
     }
